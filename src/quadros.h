@@ -8,21 +8,32 @@
 
 /* Fonte de quadros lida diretamente da árvore B+.
  *
- * quadros_obter(f):
- *   1. cache LRU (tabela de dispersão quadro -> slot + lista duplamente encadeada)
- *   2. índice (tabela de dispersão quadro -> folha/posição da chave f*12150);
- *      na 1ª vez faz a busca na árvore (bmais_localizar) e guarda o resultado
- *   3. lê as 12.150 chaves do quadro seguindo o encadeamento das folhas
+ * O player pede "o quadro f" e este módulo devolve os 12.441.600 bytes dele.
+ * Para isso, quadros_obter(f) tenta três caminhos, do mais barato ao mais caro:
+ *
+ *   1. Cache LRU: se o quadro foi lido recentemente, ele ainda está na
+ *      memória e é devolvido na hora.
+ *   2. Índice: uma tabela de dispersão diz em qual folha e posição o quadro
+ *      começa, portanto não é preciso descer a árvore. Na primeira vez que
+ *      um quadro é pedido, entretanto, a informação ainda não existe e então
+ *      é feita a busca raiz -> folha, cujo resultado fica guardado.
+ *   3. Leitura: a partir dessa folha, as 12.150 chaves do quadro são lidas
+ *      seguindo o encadeamento das folhas.
  */
 
+/* Uma posição do cache, capaz de guardar um quadro inteiro.
+ * Os slots formam uma lista duplamente encadeada em ordem de uso, de modo que
+ * a cabeça é o mais recente e a cauda é o próximo a ser descartado. */
 typedef struct Slot {
-    int quadro;              /* -1 se livre */
-    uint8_t *dados;
-    struct Slot *ant, *prox; /* lista LRU: cabeça = mais recente */
+    int quadro;              /* qual quadro está aqui, ou -1 se estiver livre */
+    uint8_t *dados;          /* 12.441.600 bytes */
+    struct Slot *ant, *prox;
 } Slot;
 
+/* Onde um quadro começa dentro da árvore. */
 typedef struct {
-    int folha, pos;
+    int folha;  /* número do nó folha no arquivo */
+    int pos;    /* índice do item dentro dessa folha */
 } Local;
 
 typedef struct {
@@ -31,20 +42,24 @@ typedef struct {
     long total_chaves;
 
     Hash indice;      /* quadro -> Local* */
-    Hash mapa_cache;  /* quadro -> Slot*  */
+    Hash mapa_cache;  /* quadro -> Slot*, para achar um quadro no cache em O(1) */
     Slot *slots;
     int nslots;
     Slot *cabeca, *cauda;
 
-    long acertos, faltas;   /* cache */
-    long buscas_arvore;     /* descidas raiz -> folha */
+    /* Estatísticas mostradas no título da janela do player. */
+    long acertos, faltas;   /* consultas ao cache */
+    long buscas_arvore;     /* quantas vezes a árvore foi descida da raiz */
 } Quadros;
 
+/* Abre a árvore, descobre quantos quadros existem e aloca o cache com
+ * nslots quadros. */
 bool quadros_abrir(Quadros *q, const char *dados, const char *raiz, int nslots);
 void quadros_fechar(Quadros *q);
 
-/* Ponteiro para os 12.441.600 bytes do quadro f (válido até a próxima
- * chamada que cause despejo do cache). NULL em erro. */
+/* Devolve um ponteiro para os bytes do quadro f, ou NULL em caso de erro.
+ * Como o ponteiro aponta para dentro do cache, ele só é válido até que esse
+ * slot seja reaproveitado por outro quadro. */
 const uint8_t *quadros_obter(Quadros *q, int f);
 
 #endif

@@ -8,6 +8,16 @@
 #define MIN_INTERNO (BMAIS_MAX / 2)
 
 /* O arquivo de dados e apenas uma sequencia destas nos. */
+/* [comentário do trabalho] Cada nó ocupa 104.016 bytes no arquivo, e todos têm
+ * o mesmo formato, sejam folhas ou nós internos. Entretanto, cada tipo usa
+ * apenas uma parte dos campos:
+ *   - folha: n itens em itens[], ordenados por chave, e proxima com o número
+ *     da folha seguinte (ou -1 na última)
+ *   - interno: n chaves separadoras em chaves[] e n + 1 números de filhos em
+ *     filhos[], de modo que filhos[i] guarda as chaves maiores ou iguais a
+ *     chaves[i-1] e menores que chaves[i]
+ * Os campos que o tipo não usa ficam zerados, ou seja, cada nó interno gasta
+ * cerca de 103 KB com um itens[] vazio. */
 typedef struct {
     bool eh_folha;
     int n;
@@ -23,11 +33,17 @@ typedef struct {
     tNo nos[PILHA_MAX];
 } Caminho;
 
+/* [comentário do trabalho] O "endereço" de um nó é apenas o número dele.
+ * Como todos os nós têm o mesmo tamanho, o nó k começa no byte k * sizeof(tNo),
+ * e por isso os ponteiros da árvore são inteiros e não endereços de memória. */
 static long posicao(int numero)
 {
     return (long)numero * sizeof(tNo);
 }
 
+/* [comentário do trabalho] Lê o nó inteiro do disco para a memória com um
+ * único fread. Esta é a operação cara da árvore, logo o número de chamadas a
+ * ela é o que realmente mede o custo de uma busca. */
 static bool ler_no(BMais *a, int numero, tNo *p)
 {
     return numero != NULO
@@ -411,6 +427,13 @@ bool bmais_limpar(BMais *a)
     return a->dados && salvar_raiz(a);
 }
 
+/* [comentário do trabalho] Busca uma chave descendo da raiz até a folha.
+ *
+ * Em cada nó interno, o laço conta quantas separadoras são menores ou iguais
+ * à chave, e essa contagem é exatamente o índice do filho a seguir. Ao chegar
+ * a uma folha, procura o item com a chave e, se ele existir, copia-o para
+ * *item. Portanto cada chamada lê um nó por nível (4 neste arquivo) e devolve
+ * apenas um tItem, isto é, 1 KB do vídeo. */
 bool bmais_buscar(BMais *a, int chave, tItem *item)
 {
     tNo noAtual;
@@ -517,17 +540,26 @@ bool bmais_remover(BMais *a, int chave)
     return a->raiz == raiz_anterior || salvar_raiz(a);
 }
 
-/* ===== EXTENSÃO (trabalho de recuperação de vídeo) ===== */
+/* ===== EXTENSÃO (trabalho de recuperação de vídeo) =====
+ *
+ * As funções abaixo foram acrescentadas ao código do professor. Elas ficam
+ * neste arquivo, e não em quadros.c, porque precisam conhecer o tNo, que é
+ * privado a bmais.c. Nenhuma delas escreve no arquivo. */
 
+/* Igual a bmais_abrir, mas abre os arquivos apenas para leitura ("rb").
+ * A versão original usa "r+b" e, se o arquivo não existir, cria um vazio,
+ * portanto um erro de caminho ou um bug poderia estragar o arquivo.dat. */
 bool bmais_abrir_leitura(BMais *a, const char *dados, const char *raiz)
 {
     if (strlen(dados) >= sizeof a->nome_dados)
         return false;
     strcpy(a->nome_dados, dados);
-    a->arquivo_raiz = NULL;
+    a->arquivo_raiz = NULL;   /* o raizABM.dat é lido e fechado logo abaixo */
     a->dados = fopen(dados, "rb");
     if (!a->dados)
         return false;
+
+    /* O raizABM.dat contém só um int, que é o número do nó raiz. */
     FILE *r = fopen(raiz, "rb");
     if (!r || fread(&a->raiz, sizeof a->raiz, 1, r) != 1) {
         if (r)
@@ -540,6 +572,9 @@ bool bmais_abrir_leitura(BMais *a, const char *dados, const char *raiz)
     return true;
 }
 
+/* Faz a mesma descida de bmais_buscar, porém, em vez de copiar o item,
+ * devolve onde ele está: o número da folha e a posição dentro dela. Com essa
+ * informação, bmais_ler_sequencia consegue continuar a leitura dali. */
 bool bmais_localizar(BMais *a, int chave, int *folha, int *pos)
 {
     tNo no;
@@ -548,6 +583,8 @@ bool bmais_localizar(BMais *a, int chave, int *folha, int *pos)
     while (ler_no(a, posAtual, &no)) {
         int teto = 0;
         if (no.eh_folha) {
+            /* Os itens da folha estão ordenados, então basta avançar até o
+             * primeiro com chave maior ou igual à procurada. */
             while (teto < no.n && no.itens[teto].chave < chave)
                 teto++;
             if (teto < no.n && no.itens[teto].chave == chave) {
@@ -557,6 +594,8 @@ bool bmais_localizar(BMais *a, int chave, int *folha, int *pos)
             }
             return false;
         }
+        /* Nó interno: conta as separadoras menores ou iguais à chave e desce
+         * para o filho com esse índice. */
         while (teto < no.n && chave >= no.chaves[teto])
             teto++;
         posAtual = no.filhos[teto];
@@ -564,16 +603,31 @@ bool bmais_localizar(BMais *a, int chave, int *folha, int *pos)
     return false;
 }
 
+/* Copia qtd itens seguidos, a partir de (folha, pos), para dest.
+ *
+ * Esta função não desce a árvore. Ela lê a folha indicada, copia os itens a
+ * partir de pos e, quando a folha acaba, segue o campo proxima para a folha
+ * seguinte. Assim cada folha é lida uma única vez. A leitura termina quando
+ * qtd itens foram copiados, mesmo que isso aconteça no meio de uma folha.
+ *
+ * Se chave_inicial for maior ou igual a 0, cada chave lida é comparada com a
+ * esperada (chave_inicial, chave_inicial + 1, ...), e qualquer diferença é
+ * tratada como erro. Devolve o total de bytes copiados ou -1 em caso de erro. */
 long bmais_ler_sequencia(BMais *a, int folha, int pos, int qtd,
                          int chave_inicial, unsigned char *dest)
 {
-    static tNo no; /* 100 KB: fora da pilha */
+    /* Um tNo tem cerca de 100 KB, por isso fica em memória estática em vez
+     * da pilha. A consequência é que a função não pode ser usada por duas
+     * threads ao mesmo tempo, o que não acontece neste programa. */
+    static tNo no;
     long total = 0;
     int lidos = 0;
 
     while (lidos < qtd) {
         if (!ler_no(a, folha, &no) || !no.eh_folha)
             return -1;
+
+        /* Copia até acabar a folha ou até completar qtd itens. */
         for (; pos < no.n && lidos < qtd; pos++, lidos++) {
             const tItem *it = &no.itens[pos];
             if (chave_inicial >= 0 && it->chave != chave_inicial + lidos)
@@ -581,10 +635,13 @@ long bmais_ler_sequencia(BMais *a, int folha, int pos, int qtd,
             memcpy(dest + total, it->dados, (size_t)it->tamanhoDados);
             total += it->tamanhoDados;
         }
+
+        /* A folha acabou, então passa para a próxima pelo encadeamento. Na
+         * próxima folha a cópia começa do primeiro item. */
         folha = no.proxima;
         pos = 0;
         if (lidos < qtd && folha == NULO)
-            return -1;
+            return -1;   /* faltaram itens, mas as folhas terminaram */
     }
     return total;
 }
